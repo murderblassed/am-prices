@@ -1,0 +1,32 @@
+name: update-prices
+
+on:
+  schedule:
+    - cron: "0 */12 * * *"   # каждые 12 часов
+  workflow_dispatch:          # кнопка ручного запуска
+
+permissions:
+  contents: write
+
+jobs:
+  scrape-and-commit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: pip install requests
+
+      - name: Run scraper
+        run: python scraper.py
+
+      - name: Commit fresh prices.json
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "auto: обновление цен"
