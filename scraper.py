@@ -1,11 +1,15 @@
-# scraper.py v6.0 — полный сбор цен StarPets (Adopt Me!) по всем 12 вариантам петов:
+# scraper.py v6.1 — полный сбор цен StarPets (Adopt Me!) по всем 12 вариантам петов:
 # Normal, R, F, FR, N, NR, NF, NFR, M, MR, MF, MFR + все остальные категории.
-# Разделение петов по pumping (default / neon / mega_neon) × rarity полностью обходит
-# лимит ~10 000 офсетов API и корректно обновляет цены как вниз, так и вверх.
+# Исправления v6.1:
+#   - PAUSE = 1.65s (ниже лимита ~40 req/min, без штормов 429)
+#   - Умная обработка 429 (учитывает Retry-After, не бросает комбинацию на 1-й ошибке)
+#   - Повторный прогон пропущенных/пустых комбинаций в конце + проверка покрытия 5×3
+#   - Старый prices.json сохраняется как фоллбек только для ключей, не встреченных в прогоне
 
 from datetime import datetime, timezone
 import json
 import os
+import random
 import time
 import requests
 
@@ -21,7 +25,8 @@ HEADERS = {
     "Referer": "https://starpets.gg/",
 }
 LIMIT = 72
-PAUSE = 1.0
+PAUSE = 1.65          # Безопасный темп под лимиты API (~35 req/min)
+COMBO_PAUSE = 2.5     # Короткая передышка между комбинациями
 STATE_FILE = "state.json"
 PRICES_FILE = "prices.json"
 
@@ -34,8 +39,8 @@ SAFE_MAX_OFFSET = 9800  # страховка от лимита офсета API
 
 def make_combos():
     """
-    Для петов разбиваем на pumping × rarity (15 подмножеств, каждое < 6500 лотов —
-    100% покрытие без обрезания на 9800). Для остальных категорий — type × rarity.
+    Для петов: pumping (default / neon / mega_neon) × rarity (15 подмножеств, каждое < 6500 лотов).
+    Для остальных категорий: type × rarity.
     """
     out = []
     for p in PET_PUMPINGS:
@@ -64,7 +69,6 @@ def build_item_key(item: dict) -> tuple[str, str, str]:
       - Обычный пет / не-пет: "Shadow Dragon", "Ride Potion", "Unicorn Cycle"
       - Варианты петов: "R ...", "F ...", "FR ...", "N ...", "NR ...", "NF ...",
         "NFR ...", "M ...", "MR ...", "MF ...", "MFR ..."
-    Возвращает (key, rarity, item_type).
     """
     name = (item.get("display_name") or "").strip()
     if not name:
@@ -128,13 +132,14 @@ def save_prices(prices: dict):
         json.dump(out, f, ensure_ascii=False)
 
 
-def save_state(combo_idx: int, next_page: int, fresh_prices: dict):
+def save_state(combo_idx: int, next_page: int, fresh_prices: dict, failed_combos: list[int]):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(
             {
                 "combo": combo_idx,
                 "next_page": next_page,
                 "fresh_prices": fresh_prices,
+                "failed_combos": failed_combos,
             },
             f,
             ensure_ascii=False,
@@ -146,18 +151,29 @@ def load_state():
         with open(STATE_FILE, encoding="utf-8") as f:
             s = json.load(f)
         print(f"↪ state найден: комбинация #{s['combo']}, страница {s['next_page']}")
-        return int(s["combo"]), int(s["next_page"]), dict(s.get("fresh_prices") or {})
+        return (
+            int(s["combo"]),
+            int(s["next_page"]),
+            dict(s.get("fresh_prices") or {}),
+            list(s.get("failed_combos") or []),
+        )
     except FileNotFoundError:
-        return 0, 1, {}
+        return 0, 1, {}, []
     except Exception as e:
         print(f"↪ state несовместим ({e}) — старт заново")
-        return 0, 1, {}
+        return 0, 1, {}, []
 
 
-def get_page(features, page):
-    for attempt in range(6):
+def get_page(session: requests.Session, features, page) -> tuple[dict | None, str]:
+    """
+    Возвращает (data_dict_or_None, status):
+      status == "ok"   -> страница получена
+      status == "end"  -> штатный конец пагинации (400 / пустой список)
+      status == "fail" -> ошибка сети / исчерпаны ретраи 429 (комбинацию нужно повторить!)
+    """
+    for attempt in range(10):
         try:
-            r = requests.post(
+            r = session.post(
                 API,
                 headers=HEADERS,
                 timeout=30,
@@ -171,38 +187,38 @@ def get_page(features, page):
                 },
             )
             if r.status_code == 429:
-                w = 10 * (attempt + 1)
-                print(f"  429, жду {w}с")
-                time.sleep(w)
+                ra = r.headers.get("Retry-After")
+                try:
+                    w = max(15.0, float(ra)) if ra else min(90.0, 15.0 * (attempt + 1))
+                except ValueError:
+                    w = min(90.0, 15.0 * (attempt + 1))
+                print(f"  429 (попытка {attempt + 1}/10), жду {w:.0f}с")
+                time.sleep(w + random.uniform(0.5, 2.0))
                 continue
             if r.status_code == 400:
-                return None
+                return None, "end"
             r.raise_for_status()
             body = r.json()
             if body.get("error") or not body.get("data"):
-                return None
-            return body["data"]
+                return None, "end"
+            return body["data"], "ok"
         except requests.exceptions.HTTPError as e:
             code = e.response.status_code if e.response is not None else "?"
-            w = 15 * (attempt + 1)
-            print(f"  HTTP {code}, жду {w}с")
+            w = min(60.0, 10.0 * (attempt + 1))
+            print(f"  HTTP {code} (попытка {attempt + 1}/10), жду {w:.0f}с")
             time.sleep(w)
         except requests.exceptions.RequestException as e:
-            w = 15 * (attempt + 1)
-            print(f"  сеть ({type(e).__name__}), жду {w}с")
+            w = min(60.0, 10.0 * (attempt + 1))
+            print(f"  сеть ({type(e).__name__}, попытка {attempt + 1}/10), жду {w:.0f}с")
             time.sleep(w)
         except json.JSONDecodeError:
-            w = 15 * (attempt + 1)
-            print(f"  битый JSON, жду {w}с")
+            w = min(45.0, 10.0 * (attempt + 1))
+            print(f"  битый JSON (попытка {attempt + 1}/10), жду {w:.0f}с")
             time.sleep(w)
-    return None
+    return None, "fail"
 
 
 def process_items(items, fresh_prices: dict) -> int:
-    """
-    Записывает минимальную актуальную цену текущего прогона отдельно для каждого варианта
-    (Normal, R, F, FR, N, NR, NF, NFR, M, MR, MF, MFR) и для всех не-петов.
-    """
     updated = 0
     for it in items:
         key, rarity, _itype = build_item_key(it)
@@ -221,10 +237,60 @@ def process_items(items, fresh_prices: dict) -> int:
     return updated
 
 
-def scrape():
-    combo_start, page_start, fresh_prices = load_state()
+def run_combo(session: requests.Session, ci: int, total_combos: int, feats, page_start: int, fresh_prices: dict) -> bool:
+    label = "|".join(f"{f['key']}={','.join(f['values'])}" for f in feats)
+    page = page_start
+    print(f"\n▶ Комбинация {ci + 1}/{total_combos}: {label}")
 
-    # Старый файл держим только как резерв для позиций, которых временно не было на рынке
+    subset_total = None
+    had_failure = False
+    while True:
+        if (page - 1) * LIMIT >= SAFE_MAX_OFFSET:
+            print(f"  офсет-потолок достигнут на стр.{page}, завершаю подмножество")
+            break
+
+        data, status = get_page(session, feats, page)
+        if status == "fail":
+            print(f"  ⚠ Ошибка на стр.{page} ({label}) — помечаю на повторный прогон")
+            had_failure = True
+            break
+
+        items = (data or {}).get("items", [])
+        if not items:
+            break
+
+        if subset_total is None and data.get("total"):
+            subset_total = int(data["total"])
+            need_pages = (subset_total + LIMIT - 1) // LIMIT
+            print(f"  в подмножестве {subset_total} лотов (~{need_pages} стр.)")
+
+        added = process_items(items, fresh_prices)
+        print(f"  [{ci + 1}:{page}] +{added} (ключей в прогоне: {len(fresh_prices)})")
+
+        if len(items) < LIMIT:
+            break
+
+        page += 1
+        time.sleep(PAUSE + random.uniform(0.0, 0.25))
+
+        if page % 25 == 0:
+            save_state(ci, page, fresh_prices, [])
+
+    return not had_failure
+
+
+def print_coverage(prices: dict):
+    print("\n--- Покрытие петов (5 редкостей × 3 тира) ---")
+    for rar in RARITIES:
+        c_r = sum(1 for k, v in prices.items() if v.get("rarity") == rar and k.startswith(("R ", "F ", "FR ")))
+        c_n = sum(1 for k, v in prices.items() if v.get("rarity") == rar and k.startswith(("N ", "NR ", "NF ", "NFR ")))
+        c_m = sum(1 for k, v in prices.items() if v.get("rarity") == rar and k.startswith(("M ", "MR ", "MF ", "MFR ")))
+        print(f"  {rar:11s} -> default(R/F/FR)={c_r:4d}  neon={c_n:4d}  mega={c_m:4d}")
+
+
+def scrape():
+    combo_start, page_start, fresh_prices, failed_combos = load_state()
+
     old_prices = {}
     try:
         with open(PRICES_FILE, encoding="utf-8") as f:
@@ -235,43 +301,26 @@ def scrape():
         pass
 
     combos = make_combos()
+    session = requests.Session()
 
     for ci in range(combo_start, len(combos)):
-        feats = combos[ci]
-        label = "|".join(f"{f['key']}={','.join(f['values'])}" for f in feats)
-        page = page_start if ci == combo_start else 1
-        print(f"\n▶ Комбинация {ci + 1}/{len(combos)}: {label}")
+        p_start = page_start if ci == combo_start else 1
+        ok = run_combo(session, ci, len(combos), combos[ci], p_start, fresh_prices)
+        if not ok and ci not in failed_combos:
+            failed_combos.append(ci)
+        save_state(ci + 1, 1, fresh_prices, failed_combos)
+        time.sleep(COMBO_PAUSE)
 
-        subset_total = None
-        while True:
-            if (page - 1) * LIMIT >= SAFE_MAX_OFFSET:
-                print(f"  офсет-потолок достигнут на стр.{page}, завершаю подмножество")
-                break
+    # Повторный прогон всех комбинаций, на которых был 429/сбой сети
+    if failed_combos:
+        print(f"\n↻ Повторный прогон {len(failed_combos)} упавших комбинаций (пауза 30с)...")
+        time.sleep(30)
+        for ci in list(failed_combos):
+            ok = run_combo(session, ci, len(combos), combos[ci], 1, fresh_prices)
+            if ok:
+                failed_combos.remove(ci)
+            time.sleep(COMBO_PAUSE)
 
-            data = get_page(feats, page)
-            items = (data or {}).get("items", [])
-            if not items:
-                break
-            if subset_total is None and data.get("total"):
-                subset_total = int(data["total"])
-                need_pages = (subset_total + LIMIT - 1) // LIMIT
-                print(f"  в подмножестве {subset_total} лотов (~{need_pages} стр.)")
-
-            added = process_items(items, fresh_prices)
-            print(f"  [{ci + 1}:{page}] +{added} (ключей в прогоне: {len(fresh_prices)})")
-
-            if len(items) < LIMIT:
-                break
-
-            page += 1
-            time.sleep(PAUSE)
-
-            if page % 25 == 0:
-                save_state(ci, page, fresh_prices)
-
-        save_state(ci + 1, 1, fresh_prices)
-
-    # Объединяем: свежие цены всегда перезаписывают старые (и вверх, и вниз!)
     merged = dict(old_prices)
     merged.update(fresh_prices)
     save_prices(merged)
@@ -280,7 +329,8 @@ def scrape():
         os.remove(STATE_FILE)
 
     print("=" * 50)
-    print(f"ГОТОВО: {len(merged)} вариантов/предметов (свежих за прогон: {len(fresh_prices)})")
+    print(f"ГОТОВО: {len(merged)} вариантов/предметов (свежих за прогон: {len(fresh_prices)}, ошибок: {len(failed_combos)})")
+    print_coverage(merged)
 
 
 if __name__ == "__main__":
