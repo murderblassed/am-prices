@@ -26,7 +26,19 @@ jobs:
       - name: Run scraper
         run: python scraper.py
 
-      - name: Commit fresh prices.json
-        uses: stefanzweifel/git-auto-commit-action@v5
-        with:
-          commit_message: "auto: обновление цен"
+      - name: Commit and push prices.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add prices.json
+          if git diff --cached --quiet; then
+            echo "No changes to prices.json"
+            exit 0
+          fi
+          git commit -m "auto: обновление цен"
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin main && exit 0
+            echo "Push retry $i..."
+            sleep 3
+          done
+          exit 1
