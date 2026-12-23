@@ -2,7 +2,7 @@ name: update-mm2-prices
 
 on:
   schedule:
-    - cron: "0 */6 * * *"   # каждые 6 часов
+    - cron: "30 */6 * * *"   # каждые 6 часов (со сдвигом 30м от update-prices)
   workflow_dispatch:          # кнопка ручного запуска
 
 permissions:
@@ -23,8 +23,19 @@ jobs:
       - name: Run MM2 scraper
         run: python mm2_prices_scraper.py
 
-      - name: Commit fresh mm2_prices.json
-        uses: stefanzweifel/git-auto-commit-action@v5
-        with:
-          file_pattern: mm2_prices.json
-          commit_message: "auto: обновление цен MM2"
+      - name: Commit and push mm2_prices.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add mm2_prices.json
+          if git diff --cached --quiet; then
+            echo "No changes to mm2_prices.json"
+            exit 0
+          fi
+          git commit -m "auto: обновление цен MM2"
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin main && exit 0
+            echo "Push retry $i..."
+            sleep 3
+          done
+          exit 1
