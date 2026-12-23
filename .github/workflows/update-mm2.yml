@@ -1,0 +1,30 @@
+name: update-mm2-prices
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # каждые 6 часов
+  workflow_dispatch:          # кнопка ручного запуска
+
+permissions:
+  contents: write
+
+jobs:
+  scrape-mm2-and-commit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run MM2 scraper
+        run: python mm2_prices_scraper.py
+
+      - name: Commit fresh mm2_prices.json
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          file_pattern: mm2_prices.json
+          commit_message: "auto: обновление цен MM2"
