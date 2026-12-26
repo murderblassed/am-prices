@@ -1,4 +1,4 @@
-"""Standalone StarPets MM2 RUB price scraper for GitHub Actions -> mm2_prices.json."""
+"""Standalone StarPets MM2 RUB price scraper v2.0 (anti-inflation via avgPrice analytics)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,31 @@ OUT_FILE = Path(__file__).resolve().parent / "mm2_prices.json"
 AMOUNT = 72
 PAUSE_SEC = 0.45
 
+# Если минимальная цена на витрине выше средней цены продаж (avgPrice) более чем на 25%,
+# откатываемся на реальную среднюю цену продаж StarPets (защита от накрутки/перелива).
+MAX_PRICE_TO_AVG_RATIO = 1.25
+LOW_RARITIES = frozenset({"common", "uncommon", "rare", "legendary"})
+LOW_RARITY_NO_AVG_CAP = 20.0
+
+
+def compute_fair_mm2_price(price: float, avg_price: float, rare: str) -> tuple[float | None, str]:
+    p = round(float(price), 2) if price and price > 0 else 0.0
+    a = round(float(avg_price), 2) if avg_price and avg_price > 0 else 0.0
+    r_low = str(rare or "").strip().lower()
+
+    if p <= 0 and a <= 0:
+        return None, "empty"
+    if a > 0:
+        if p <= 0:
+            return a, "avg"
+        if p <= a * MAX_PRICE_TO_AVG_RATIO:
+            return p, "min"
+        return a, "avg"
+    # avgPrice == 0 (нет аналитики продаж): не пропускаем фейковые дорогие коммонки/леги
+    if r_low in LOW_RARITIES and p > LOW_RARITY_NO_AVG_CAP:
+        return None, "filtered"
+    return p, "min_noavg"
+
 
 def scrape_mm2_prices() -> dict:
     headers = {
@@ -30,6 +55,8 @@ def scrape_mm2_prices() -> dict:
     prices: dict = {}
     total_pages = 1
     page = 1
+    clamped = 0
+    filtered = 0
 
     while page <= total_pages and page <= 40:
         body = json.dumps(
@@ -79,28 +106,38 @@ def scrape_mm2_prices() -> dict:
                 continue
             p_val = float(it.get("price") or 0) if isinstance(it.get("price"), (int, float)) else 0.0
             a_val = float(it.get("avgPrice") or 0) if isinstance(it.get("avgPrice"), (int, float)) else 0.0
-            eff = p_val or a_val
-            if eff <= 0:
+            rare = str(it.get("rare") or "").strip()
+
+            fair, src = compute_fair_mm2_price(p_val, a_val, rare)
+            if fair is None:
+                if src == "filtered":
+                    filtered += 1
                 continue
+            if src == "avg" and p_val > a_val * MAX_PRICE_TO_AVG_RATIO:
+                clamped += 1
+
             prev = prices.get(real_name)
-            if prev is None or eff < float(prev["min"]):
+            if prev is None or fair < float(prev["min"]):
                 prices[real_name] = {
-                    "min": round(eff, 2),
-                    "avg": round(a_val or eff, 2),
+                    "min": round(fair, 2),
+                    "avg": round(a_val or fair, 2),
                     "name": str(it.get("name") or real_name).strip(),
                     "type": str(it.get("type") or "weapon"),
-                    "rare": str(it.get("rare") or ""),
+                    "rare": rare,
                     "chroma": bool(it.get("chroma")),
+                    "src": src,
                 }
 
         page += 1
         if page <= total_pages:
             time.sleep(PAUSE_SEC)
 
+    print(f"[mm2] anti-inflation: clamped_to_avg={clamped}, filtered_noavg={filtered}", flush=True)
     return {
         "updated": datetime.now(timezone.utc).isoformat(),
         "currency": "rub",
         "game": "mm2",
+        "anti_inflation": True,
         "count": len(prices),
         "prices": prices,
     }
